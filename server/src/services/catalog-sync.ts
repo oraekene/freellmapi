@@ -74,8 +74,38 @@ const SETTING_APPLIED_JSON = 'catalog_applied_json';
 const SETTING_LAST_SYNC_MS = 'catalog_last_sync_ms';
 const SETTING_LAST_ERROR = 'catalog_last_error';
 
+export type CatalogPruneMode = 'strict' | 'custom-preserve' | 'additive';
+
 export function catalogBaseUrl(): string {
   return (process.env.CATALOG_BASE_URL ?? DEFAULT_BASE_URL).replace(/\/$/, '');
+}
+
+export function catalogFeedUrl(): string {
+  const explicit = process.env.CATALOG_FEED_URL?.trim();
+  if (explicit) return explicit;
+  return `${catalogBaseUrl()}/v1/latest`;
+}
+
+export function catalogAuthToken(): string | undefined {
+  return process.env.CATALOG_AUTH_TOKEN?.trim() || undefined;
+}
+
+export function catalogSyncIntervalMs(): number {
+  const raw = process.env.CATALOG_SYNC_INTERVAL_MS?.trim();
+  if (!raw) return SYNC_INTERVAL_MS;
+  const ms = Number(raw);
+  return Number.isFinite(ms) && ms > 0 ? Math.floor(ms) : SYNC_INTERVAL_MS;
+}
+
+export function catalogPruneMode(): CatalogPruneMode {
+  const raw = process.env.CATALOG_PRUNE_MODE?.trim().toLowerCase();
+  if (raw === 'strict' || raw === 'custom-preserve' || raw === 'additive') return raw;
+  return process.env.CATALOG_FEED_URL?.trim() ? 'custom-preserve' : 'strict';
+}
+
+export function isCatalogSyncDisabled(): boolean {
+  const raw = process.env.CATALOG_DISABLE_SYNC?.trim().toLowerCase();
+  return process.env.CATALOG_SYNC_DISABLED === '1' || raw === 'true' || raw === '1';
 }
 
 type FetchLike = (input: string | URL, init?: RequestInit) => Promise<Response>;
@@ -124,9 +154,45 @@ export async function catalogFetch(input: string | URL, init?: RequestInit): Pro
   }
 }
 
-function catalogPublicKey(): crypto.KeyObject {
-  const pem = process.env.CATALOG_PUBKEY ? process.env.CATALOG_PUBKEY.replace(/\\n/g, '\n') : PINNED_CATALOG_PUBKEY;
-  return crypto.createPublicKey({ key: pem, format: 'pem' });
+function parseSpkiPublicKey(keyPemOrBase64: string): crypto.KeyObject {
+  const normalized = keyPemOrBase64.replace(/\\n/g, '\n').trim();
+  if (normalized.includes('BEGIN PUBLIC KEY')) {
+    return crypto.createPublicKey({ key: normalized, format: 'pem' });
+  }
+  return crypto.createPublicKey({
+    key: Buffer.from(normalized, 'base64'),
+    format: 'der',
+    type: 'spki',
+  });
+}
+
+export function verifyCatalogSignature(
+  rawBytes: Buffer,
+  signatureBase64: string,
+  primaryKey: string,
+  fallbackKey?: string,
+): boolean {
+  const verifyWithKey = (keyPemOrBase64: string): boolean => {
+    if (!keyPemOrBase64.trim()) return false;
+    try {
+      const publicKey = parseSpkiPublicKey(keyPemOrBase64);
+      return crypto.verify(null, rawBytes, publicKey, Buffer.from(signatureBase64.trim(), 'base64'));
+    } catch {
+      return false;
+    }
+  };
+  if (verifyWithKey(primaryKey)) return true;
+  if (fallbackKey && verifyWithKey(fallbackKey)) return true;
+  return false;
+}
+
+function catalogPublicKeyStrings(): { primary: string; previous?: string } {
+  const primary =
+    process.env.CATALOG_PUBLIC_KEY?.trim() ||
+    process.env.CATALOG_PUBKEY?.trim() ||
+    PINNED_CATALOG_PUBKEY;
+  const previous = process.env.CATALOG_PUBLIC_KEY_PREVIOUS?.trim() || undefined;
+  return { primary, previous };
 }
 
 export interface LicenseStatus {
@@ -528,13 +594,18 @@ export function appliedCatalogPlatforms(db: Db): Set<string> {
   return platforms;
 }
 
-export function applyCatalog(db: Db, catalog: Catalog): NonNullable<SyncResult['counts']> {
+export function applyCatalog(
+  db: Db,
+  catalog: Catalog,
+  pruneMode?: CatalogPruneMode,
+): NonNullable<SyncResult['counts']> {
+  const resolvedMode = pruneMode ?? catalogPruneMode();
   // One transaction for the whole apply (#1047): the body runs hundreds of
   // individual statements, and under WAL each one outside a transaction is its
   // own commit + fsync executed on the event loop. On slow storage that made
   // the 12-hourly sync freeze every in-flight request — including the 3-query
   // profile-activate POST — for minutes.
-  return db.transaction(() => applyCatalogInner(db, catalog))();
+  return db.transaction(() => applyCatalogInner(db, catalog, resolvedMode))();
 }
 
 /**
@@ -551,7 +622,11 @@ function catalogBringsNewEvidence(catalog: Catalog): boolean {
   return getSetting(SETTING_APPLIED_VERSION) !== catalog.version || getSetting(SETTING_APPLIED_TIER) !== catalog.tier;
 }
 
-function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['counts']> {
+function applyCatalogInner(
+  db: Db,
+  catalog: Catalog,
+  pruneMode: CatalogPruneMode,
+): NonNullable<SyncResult['counts']> {
   const counts = { updated: 0, inserted: 0, removed: 0, skippedUnknownPlatform: 0, quirks: 0 };
   // Read once: the applied-version settings are only written after this
   // transaction returns, so they cannot change underneath the loop.
@@ -697,12 +772,13 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
       // never-touch rule for custom-provider models). The row also survives
       // the prune below because the delete pass only considers source='catalog'.
       if (row && row.source === 'user') continue;
+      if (row && row.source === 'live-discovery' && pruneMode !== 'strict') continue;
       // #1348: a DISCOVERED row is the opposite case. Discovery only fills a
       // gap the catalog left, so once the catalog lists the model it takes the
       // row over: the metadata below replaces discovery's guesses and the row
       // becomes catalog-owned (pruned with the catalog from then on). Local
       // disables survive, like on any catalog row.
-      if (row && row.source === DISCOVERED_MODEL_SOURCE) adoptModel.run(row.id);
+      if (row && row.source === DISCOVERED_MODEL_SOURCE && pruneMode === 'strict') adoptModel.run(row.id);
       const fields = {
         displayName: m.displayName,
         intelligenceRank: m.intelligenceRank,
@@ -953,187 +1029,139 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
     }
     ensureAllModelsInProfiles(db);
 
-    // Remove catalog-managed models that the catalog no longer lists.
-    // Ownership is decided by the `source` provenance column: only rows the
-    // catalog itself created are prune candidates. Rows with source='user'
-    // (declarative config, admin adds, custom endpoints) are never deleted
-    // here, no matter what their size_label or platform says — that replaces
-    // the old size_label NOT IN ('User','Custom') heuristic, which lost user
-    // rows whose label didn't follow the convention. The platform/key_id
-    // predicates stay as belt and braces.
-    const candidates = db
-      .prepare(`
-        SELECT id, platform, model_id
-          FROM models
-         WHERE platform != 'custom'
-           AND key_id IS NULL
-           AND source = 'catalog'
-      `)
-      .all() as { id: number; platform: string; model_id: string }[];
-    const deleteFb = db.prepare('DELETE FROM fallback_config WHERE model_db_id = ?');
-    const deleteModel = db.prepare('DELETE FROM models WHERE id = ?');
-    for (const c of candidates) {
-      if (!hasProvider(c.platform as Platform)) continue; // not catalog-managed by this binary
-      if (!inCatalog.has(`${c.platform}:${c.model_id}`)) {
-        deleteFb.run(c.id);
-        deleteModel.run(c.id);
-        counts.removed++;
-      }
-    }
-
-    // #1348: retire discovered rows on every platform the catalog now
-    // manages. A platform counts as managed when this catalog carries ANY row
-    // for it (chat, media, embedding, STT or video; enabled or disabled, since
-    // a disabled row is still an audit verdict) or names it in
-    // managedPlatforms. Rows the catalog listed were adopted above and are
-    // source='catalog' by now, so what is left is exactly the discovered
-    // stopgap the catalog has superseded.
-    const managed = catalogPlatforms(catalog);
-    const discoveredRows = db
-      .prepare('SELECT id, platform FROM models WHERE source = ?')
-      .all(DISCOVERED_MODEL_SOURCE) as { id: number; platform: string }[];
-    for (const d of discoveredRows) {
-      if (!managed.has(d.platform)) continue;
-      deleteFb.run(d.id);
-      deleteModel.run(d.id);
-      counts.removed++;
-    }
-
-    // #1516: sweep rows pinned to keys that no longer exist. The DELETE-key
-    // cascade in routes/keys.ts removes these at delete time; this is the
-    // backstop for orphans from older builds or manual DB edits. Shared rows
-    // (key_id NULL) are never touched — only key-bound rows whose key is gone.
-    const orphanChat = db
-      .prepare('SELECT id FROM models WHERE key_id IS NOT NULL AND key_id NOT IN (SELECT id FROM api_keys)')
-      .all() as { id: number }[];
-    for (const o of orphanChat) {
-      deleteFb.run(o.id);
-      deleteModel.run(o.id);
-      counts.removed++;
-    }
-    counts.removed += (db.prepare('DELETE FROM embedding_models WHERE key_id IS NOT NULL AND key_id NOT IN (SELECT id FROM api_keys)').run().changes as number);
-    counts.removed += (db.prepare('DELETE FROM media_models WHERE key_id IS NOT NULL AND key_id NOT IN (SELECT id FROM api_keys)').run().changes as number);
-
-    // Every media prune below only considers source='catalog' rows: a media
-    // row the operator registered on a native platform is never deleted here.
-    // Remove media models the catalog no longer lists (own table, no
-    // fallback_config). Deliberately an ALLOWLIST of the two modalities that
-    // `models[]` maintains, not "everything except transcription": video and
-    // transcription rows come from their own optional snapshots below, so a
-    // catalog that omits those keys must leave them alone. Widening this back
-    // to a `!=` filter would silently delete every video row on the first sync
-    // from an older catalog.
-    const mediaCandidates = db
-      .prepare("SELECT id, platform, model_id FROM media_models WHERE modality IN ('image', 'audio') AND source = 'catalog'")
-      .all() as { id: number; platform: string; model_id: string }[];
-    const deleteMedia = db.prepare('DELETE FROM media_models WHERE id = ?');
-    for (const c of mediaCandidates) {
-      if (!MEDIA_PLATFORMS.has(c.platform)) continue; // not media-managed by this binary
-      if (!inMediaCatalog.has(`${c.platform}:${c.model_id}`)) {
-        deleteMedia.run(c.id);
-        counts.removed++;
-      }
-    }
-
-    // Prune video rows only when this catalog actually carries the dedicated
-    // snapshot. An older catalog cannot know whether a video row was retired.
-    if (catalog.videoModels) {
-      const videoCandidates = db
-        .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = 'video' AND source = 'catalog'")
-        .all() as { id: number; platform: string; model_id: string }[];
-      for (const c of videoCandidates) {
-        if (!VIDEO_PLATFORMS.has(c.platform)) continue;
-        if (!inVideoCatalog.has(`${c.platform}:${c.model_id}`)) {
-          deleteMedia.run(c.id);
-          counts.removed++;
-        }
-      }
-    }
-
-    // Prune search engines only when the catalog carries the searchEngines
-    // snapshot. Custom search relays (platform 'custom') are the user's own
-    // and never pruned.
-    if (catalog.searchEngines) {
-      const searchCandidates = db
-        .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = ? AND source = 'catalog'")
-        .all(SEARCH_MODALITY) as { id: number; platform: string; model_id: string }[];
-      for (const c of searchCandidates) {
-        if (!SEARCH_ENGINE_PLATFORMS.has(c.platform)) continue;
-        if (!inSearchCatalog.has(`${c.platform}:${c.model_id}`)) {
-          deleteMedia.run(c.id);
-          counts.removed++;
-        }
-      }
-    }
-
-    // Prune decision models only when the catalog carries the decisionModels
-    // snapshot (same rule as search engines).
-    if (catalog.decisionModels) {
-      const decisionCandidates = db
-        .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = ? AND source = 'catalog'")
-        .all(DECISION_MODALITY) as { id: number; platform: string; model_id: string }[];
-      for (const c of decisionCandidates) {
-        if (!CATALOG_DECISION_PLATFORMS.has(c.platform)) continue;
-        if (!inDecisionCatalog.has(`${c.platform}:${c.model_id}`)) {
-          deleteMedia.run(c.id);
-          counts.removed++;
-        }
-      }
-    }
-
-    // Prune transcription rows only when the catalog actually carries the
-    // snapshot (mirrors the embeddings rule), scoped to the modality so
-    // image/audio rows are never touched by it.
-    if (catalog.transcriptionModels) {
-      const sttCandidates = db
-        .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = 'transcription' AND source = 'catalog'")
-        .all() as { id: number; platform: string; model_id: string }[];
-      for (const c of sttCandidates) {
-        if (!TRANSCRIPTION_PLATFORMS.has(c.platform)) continue;
-        if (!inTranscriptionCatalog.has(`${c.platform}:${c.model_id}`)) {
-          deleteMedia.run(c.id);
-          counts.removed++;
-        }
-      }
-    }
-
-    // Embeddings are their own full snapshot. Older catalogs omit this field,
-    // AND catalogs may publish `embeddings: []` while still shipping model
-    // rows — both cases mean "retain the app's bundled embedding baseline
-    // untouched". The JS truthy check on a non-empty array object would
-    // misfire on `[]`, wiping the seeded rows; gate on length instead.
-    if (catalog.embeddings && catalog.embeddings.length > 0) {
-      // Ownership is decided by the `source` provenance column, exactly as it
-      // is for the chat `models` table: only rows the catalog itself created
-      // are prune candidates. A row the operator registered on a NATIVE
-      // platform (source='user') is never deleted here, no matter what its
-      // platform or key_id says.
-      //
-      // The old guard could only fall back on `platform != 'custom' AND
-      // key_id IS NULL`, because embedding_models had no size_label and so no
-      // way to tell a hand-added row from a catalog row. That made every
-      // natively-registered embedding model indistinguishable from a
-      // catalog-owned one, and the next sync deleted it if the signed catalog
-      // did not list it — which is how nvidia/nemotron-3.5-embed-1b was lost.
-      // That model could not even be registered as a custom endpoint (NVIDIA's
-      // 3.5 family is asymmetric and rejects the custom probe with HTTP 400
-      // "'input_type' parameter is required for asymmetric models"), so
-      // binding it to a key was the only way to keep it alive.
-      const embeddingCandidates = db
+    if (pruneMode !== 'additive') {
+      // Remove catalog-managed models that the catalog no longer lists.
+      // Ownership is decided by the `source` provenance column: only rows the
+      // catalog itself created are prune candidates. Rows with source='user' or
+      // 'live-discovery' are never deleted here.
+      const candidates = db
         .prepare(`
           SELECT id, platform, model_id
-            FROM embedding_models
+            FROM models
            WHERE platform != 'custom'
              AND key_id IS NULL
              AND source = 'catalog'
         `)
         .all() as { id: number; platform: string; model_id: string }[];
-      const deleteEmbedding = db.prepare('DELETE FROM embedding_models WHERE id = ?');
-      for (const c of embeddingCandidates) {
-        if (!EMBEDDING_PLATFORMS.has(c.platform)) continue;
-        if (!inEmbeddingCatalog.has(`${c.platform}:${c.model_id}`)) {
-          deleteEmbedding.run(c.id);
+      const deleteFb = db.prepare('DELETE FROM fallback_config WHERE model_db_id = ?');
+      const deleteModel = db.prepare('DELETE FROM models WHERE id = ?');
+      for (const c of candidates) {
+        if (!hasProvider(c.platform as Platform)) continue; // not catalog-managed by this binary
+        if (!inCatalog.has(`${c.platform}:${c.model_id}`)) {
+          deleteFb.run(c.id);
+          deleteModel.run(c.id);
           counts.removed++;
+        }
+      }
+
+      // #1348: In 'strict' mode, retire discovered rows on every platform the catalog
+      // manages. In 'custom-preserve', discovered rows stay intact across syncs.
+      if (pruneMode === 'strict') {
+        const managed = catalogPlatforms(catalog);
+        const discoveredRows = db
+          .prepare('SELECT id, platform FROM models WHERE source = ?')
+          .all(DISCOVERED_MODEL_SOURCE) as { id: number; platform: string }[];
+        for (const d of discoveredRows) {
+          if (!managed.has(d.platform)) continue;
+          deleteFb.run(d.id);
+          deleteModel.run(d.id);
+          counts.removed++;
+        }
+      }
+
+      // #1516: sweep rows pinned to keys that no longer exist.
+      const orphanChat = db
+        .prepare('SELECT id FROM models WHERE key_id IS NOT NULL AND key_id NOT IN (SELECT id FROM api_keys)')
+        .all() as { id: number }[];
+      for (const o of orphanChat) {
+        deleteFb.run(o.id);
+        deleteModel.run(o.id);
+        counts.removed++;
+      }
+      counts.removed += (db.prepare('DELETE FROM embedding_models WHERE key_id IS NOT NULL AND key_id NOT IN (SELECT id FROM api_keys)').run().changes as number);
+      counts.removed += (db.prepare('DELETE FROM media_models WHERE key_id IS NOT NULL AND key_id NOT IN (SELECT id FROM api_keys)').run().changes as number);
+
+      const mediaCandidates = db
+        .prepare("SELECT id, platform, model_id FROM media_models WHERE modality IN ('image', 'audio') AND source = 'catalog'")
+        .all() as { id: number; platform: string; model_id: string }[];
+      const deleteMedia = db.prepare('DELETE FROM media_models WHERE id = ?');
+      for (const c of mediaCandidates) {
+        if (!MEDIA_PLATFORMS.has(c.platform)) continue;
+        if (!inMediaCatalog.has(`${c.platform}:${c.model_id}`)) {
+          deleteMedia.run(c.id);
+          counts.removed++;
+        }
+      }
+
+      if (catalog.videoModels) {
+        const videoCandidates = db
+          .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = 'video' AND source = 'catalog'")
+          .all() as { id: number; platform: string; model_id: string }[];
+        for (const c of videoCandidates) {
+          if (!VIDEO_PLATFORMS.has(c.platform)) continue;
+          if (!inVideoCatalog.has(`${c.platform}:${c.model_id}`)) {
+            deleteMedia.run(c.id);
+            counts.removed++;
+          }
+        }
+      }
+
+      if (catalog.searchEngines) {
+        const searchCandidates = db
+          .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = ? AND source = 'catalog'")
+          .all(SEARCH_MODALITY) as { id: number; platform: string; model_id: string }[];
+        for (const c of searchCandidates) {
+          if (!SEARCH_ENGINE_PLATFORMS.has(c.platform)) continue;
+          if (!inSearchCatalog.has(`${c.platform}:${c.model_id}`)) {
+            deleteMedia.run(c.id);
+            counts.removed++;
+          }
+        }
+      }
+
+      if (catalog.decisionModels) {
+        const decisionCandidates = db
+          .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = ? AND source = 'catalog'")
+          .all(DECISION_MODALITY) as { id: number; platform: string; model_id: string }[];
+        for (const c of decisionCandidates) {
+          if (!CATALOG_DECISION_PLATFORMS.has(c.platform)) continue;
+          if (!inDecisionCatalog.has(`${c.platform}:${c.model_id}`)) {
+            deleteMedia.run(c.id);
+            counts.removed++;
+          }
+        }
+      }
+
+      if (catalog.transcriptionModels) {
+        const sttCandidates = db
+          .prepare("SELECT id, platform, model_id FROM media_models WHERE modality = 'transcription' AND source = 'catalog'")
+          .all() as { id: number; platform: string; model_id: string }[];
+        for (const c of sttCandidates) {
+          if (!TRANSCRIPTION_PLATFORMS.has(c.platform)) continue;
+          if (!inTranscriptionCatalog.has(`${c.platform}:${c.model_id}`)) {
+            deleteMedia.run(c.id);
+            counts.removed++;
+          }
+        }
+      }
+
+      if (catalog.embeddings && catalog.embeddings.length > 0) {
+        const embeddingCandidates = db
+          .prepare(`
+            SELECT id, platform, model_id
+              FROM embedding_models
+             WHERE platform != 'custom'
+               AND key_id IS NULL
+               AND source = 'catalog'
+          `)
+          .all() as { id: number; platform: string; model_id: string }[];
+        const deleteEmbedding = db.prepare('DELETE FROM embedding_models WHERE id = ?');
+        for (const c of embeddingCandidates) {
+          if (!EMBEDDING_PLATFORMS.has(c.platform)) continue;
+          if (!inEmbeddingCatalog.has(`${c.platform}:${c.model_id}`)) {
+            deleteEmbedding.run(c.id);
+            counts.removed++;
+          }
         }
       }
     }
@@ -1165,15 +1193,22 @@ function applyCatalogInner(db: Db, catalog: Catalog): NonNullable<SyncResult['co
  * added or removed, where the tier can change without the version changing.
  */
 export async function syncCatalog(force = false): Promise<SyncResult> {
+  if (isCatalogSyncDisabled()) {
+    return { ok: true, action: 'up_to_date', detail: 'disabled' };
+  }
+
   const db = getDb();
   const key = getSetting(SETTING_LICENSE_KEY);
   const applied = getSetting(SETTING_APPLIED_VERSION);
+  const feedUrlRaw = catalogFeedUrl();
+  const isCustomFeed = Boolean(process.env.CATALOG_FEED_URL?.trim());
 
   try {
     const headers: Record<string, string> = {};
-    if (key) headers.Authorization = `Bearer ${key}`;
-    const url = new URL(`${catalogBaseUrl()}/v1/latest`);
-    if (applied && !force) url.searchParams.set('since', applied);
+    const authToken = catalogAuthToken() ?? key;
+    if (authToken) headers.Authorization = `Bearer ${authToken}`;
+    const url = new URL(feedUrlRaw);
+    if (!isCustomFeed && applied && !force) url.searchParams.set('since', applied);
 
     const res = await catalogFetch(url, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
 
@@ -1184,10 +1219,19 @@ export async function syncCatalog(force = false): Promise<SyncResult> {
     }
     if (!res.ok) throw new Error(`catalog fetch failed: HTTP ${res.status}`);
 
-    const signature = res.headers.get('x-catalog-signature');
-    if (!signature) throw new Error('catalog response missing signature');
     const bytes = Buffer.from(await res.arrayBuffer());
-    const verified = crypto.verify(null, bytes, catalogPublicKey(), Buffer.from(signature, 'base64'));
+    let signature = res.headers.get('x-catalog-signature');
+    if (!signature && isCustomFeed) {
+      const sigUrl = new URL(`${feedUrlRaw.replace(/\?.*$/, '')}.sig`);
+      const sigRes = await catalogFetch(sigUrl, { headers, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (sigRes.ok) {
+        signature = (await sigRes.text()).trim();
+      }
+    }
+    if (!signature) throw new Error('catalog response missing signature');
+
+    const { primary, previous } = catalogPublicKeyStrings();
+    const verified = verifyCatalogSignature(bytes, signature, primary, previous);
     if (!verified) throw new Error('catalog signature verification FAILED — discarding response');
 
     const parsed: unknown = JSON.parse(bytes.toString('utf8'));
@@ -1341,7 +1385,7 @@ export interface CatalogSyncState {
 
 export function getSyncState(): CatalogSyncState {
   return {
-    baseUrl: catalogBaseUrl(),
+    baseUrl: process.env.CATALOG_FEED_URL?.trim() || catalogBaseUrl(),
     appliedVersion: getSetting(SETTING_APPLIED_VERSION) ?? null,
     appliedTier: getSetting(SETTING_APPLIED_TIER) ?? null,
     lastSyncMs: Number(getSetting(SETTING_LAST_SYNC_MS)) || null,
@@ -1391,16 +1435,19 @@ let cancelRetryTimer: (() => void) | null = null;
 
 export function startCatalogSync(scheduler: Scheduler): void {
   if (cancelInterval) return;
-  if (process.env.CATALOG_SYNC_DISABLED === '1') {
-    console.log('[catalog-sync] disabled via CATALOG_SYNC_DISABLED=1');
+  if (isCatalogSyncDisabled()) {
+    console.log('[catalog-sync] disabled via CATALOG_DISABLE_SYNC / CATALOG_SYNC_DISABLED');
     return;
   }
   reapplyCachedCatalog();
+  const intervalMs = catalogSyncIntervalMs();
   let failures = 0;
   const run = async () => {
     cancelRetryTimer?.();
     cancelRetryTimer = null;
-    void refreshLicenseStatus();
+    if (!process.env.CATALOG_FEED_URL?.trim()) {
+      void refreshLicenseStatus();
+    }
     const result = await syncCatalog();
     if (result.ok) {
       failures = 0;
@@ -1413,8 +1460,8 @@ export function startCatalogSync(scheduler: Scheduler): void {
     }
   };
   cancelBootTimer = scheduler.after(BOOT_DELAY_MS, run);
-  cancelInterval = scheduler.every(SYNC_INTERVAL_MS, run);
-  console.log(`[catalog-sync] polling ${catalogBaseUrl()} every ${SYNC_INTERVAL_MS / 3600000}h`);
+  cancelInterval = scheduler.every(intervalMs, run);
+  console.log(`[catalog-sync] polling ${catalogFeedUrl()} every ${intervalMs / 3600000}h`);
 }
 
 export function stopCatalogSync(): void {

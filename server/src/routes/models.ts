@@ -27,6 +27,9 @@ import { recordRequest, recordTokens } from '../services/ratelimit.js';
 import { recordMonthlyUsage } from '../services/key-budget.js';
 import { contentToString } from '../lib/content.js';
 import { providerTimeoutMs } from '../lib/provider-timeout.js';
+import { isSearchPlatform } from '../lib/search-platforms.js';
+import { MEDIA_PLATFORMS, TRANSCRIPTION_PLATFORMS, VIDEO_PLATFORMS } from '../services/media.js';
+import { EMBEDDING_PLATFORMS } from '../services/embeddings.js';
 
 export const modelsRouter = Router();
 
@@ -241,6 +244,152 @@ modelsRouter.post('/', (req: Request, res: Response) => {
       keyId: boundKeyId,
     },
   });
+});
+
+const registerModelSchema = z.object({
+  platform: z.string().min(1).max(100),
+  model_id: z.string().min(1).max(200).optional(),
+  modelId: z.string().min(1).max(200).optional(),
+  modality: z.enum(['chat', 'embedding', 'search', 'image', 'audio', 'video', 'transcription']).default('chat'),
+  display_name: z.string().min(1).max(200).optional(),
+  displayName: z.string().min(1).max(200).optional(),
+  capabilities: z.object({
+    context_window: z.number().int().positive().nullable().optional(),
+    contextWindow: z.number().int().positive().nullable().optional(),
+    supports_tools: z.boolean().optional(),
+    supportsTools: z.boolean().optional(),
+    supports_vision: z.boolean().optional(),
+    supportsVision: z.boolean().optional(),
+    dimensions: z.number().int().positive().optional(),
+    priority: z.number().int().nonnegative().optional(),
+    quota_label: z.string().optional(),
+    quotaLabel: z.string().optional(),
+  }).default({}),
+});
+
+modelsRouter.post('/register', (req: Request, res: Response) => {
+  const parsed = registerModelSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: { message: parsed.error.issues.map(e => e.message).join(', ') } });
+    return;
+  }
+
+  const raw = parsed.data;
+  const modelId = (raw.model_id ?? raw.modelId ?? '').trim();
+  if (!modelId) {
+    res.status(400).json({ error: { message: 'model_id (or modelId) is required' } });
+    return;
+  }
+
+  const rawPlatform = raw.platform.trim();
+  const isCustomSlug = rawPlatform === 'custom' || rawPlatform.startsWith('custom:');
+  const modality = raw.modality;
+  const displayName = (raw.display_name ?? raw.displayName ?? modelId).trim();
+  const caps = raw.capabilities;
+
+  const isChat = modality === 'chat' && (isCustomSlug || hasProvider(rawPlatform as Platform));
+  const isSearch = modality === 'search' && (isCustomSlug || isSearchPlatform(rawPlatform));
+  const isEmbedding = modality === 'embedding' && (isCustomSlug || EMBEDDING_PLATFORMS.has(rawPlatform));
+  const isMedia =
+    (modality === 'image' || modality === 'audio') && (isCustomSlug || MEDIA_PLATFORMS.has(rawPlatform)) ||
+    (modality === 'video' && (isCustomSlug || VIDEO_PLATFORMS.has(rawPlatform))) ||
+    (modality === 'transcription' && (isCustomSlug || TRANSCRIPTION_PLATFORMS.has(rawPlatform)));
+
+  if (!isChat && !isSearch && !isEmbedding && !isMedia) {
+    res.status(400).json({ error: `Unsupported platform (${rawPlatform}) or modality (${modality})` });
+    return;
+  }
+
+  const db = getDb();
+  const normalizedPlatform = isCustomSlug ? 'custom' : rawPlatform;
+  const endpointScope = rawPlatform.startsWith('custom:') ? rawPlatform : '';
+
+  const registerTx = db.transaction(() => {
+    if (modality === 'chat') {
+      const seed = customModelSeed(db);
+      const contextWindow = caps.context_window ?? caps.contextWindow ?? 4096;
+      const supportsTools = (caps.supports_tools ?? caps.supportsTools) ? 1 : 0;
+      const supportsVision = (caps.supports_vision ?? caps.supportsVision) ? 1 : 0;
+
+      db.prepare(`
+        INSERT INTO models (
+          platform, model_id, display_name, intelligence_rank, speed_rank, size_label,
+          monthly_token_budget, context_window, supports_tools, supports_vision, enabled, source, endpoint_scope
+        ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, 1, 'user', ?)
+        ON CONFLICT(platform, model_id, endpoint_scope) DO UPDATE SET
+          display_name = excluded.display_name,
+          context_window = COALESCE(excluded.context_window, models.context_window),
+          supports_tools = excluded.supports_tools,
+          supports_vision = excluded.supports_vision,
+          source = 'user',
+          enabled = 1
+      `).run(
+        normalizedPlatform,
+        modelId,
+        displayName,
+        seed.intelligenceRank,
+        seed.speedRank,
+        seed.sizeLabel,
+        contextWindow,
+        supportsTools,
+        supportsVision,
+        endpointScope,
+      );
+
+      const row = db.prepare(
+        'SELECT id FROM models WHERE platform = ? AND model_id = ? AND endpoint_scope = ?',
+      ).get(normalizedPlatform, modelId, endpointScope) as { id: number };
+      const inChain = db.prepare('SELECT 1 FROM fallback_config WHERE model_db_id = ?').get(row.id);
+      if (!inChain) {
+        const max = db.prepare('SELECT COALESCE(MAX(priority), 0) AS m FROM fallback_config').get() as { m: number };
+        db.prepare('INSERT INTO fallback_config (model_db_id, priority, enabled) VALUES (?, ?, 1)').run(row.id, max.m + 1);
+      }
+      ensureModelInProfiles(db, row.id);
+      clearCatalogModelTombstone(db, 'chat', normalizedPlatform, modelId);
+    } else if (modality === 'embedding') {
+      db.prepare(`
+        INSERT INTO embedding_models (
+          family, platform, model_id, display_name, dimensions, priority, enabled, quota_label, source
+        ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, 'user')
+        ON CONFLICT(platform, model_id) DO UPDATE SET
+          display_name = excluded.display_name,
+          dimensions = excluded.dimensions,
+          source = 'user',
+          enabled = 1
+      `).run(
+        modelId,
+        normalizedPlatform,
+        modelId,
+        displayName,
+        caps.dimensions ?? 768,
+        caps.priority ?? 10,
+        caps.quota_label ?? caps.quotaLabel ?? '',
+      );
+    } else {
+      db.prepare(`
+        INSERT INTO media_models (
+          platform, model_id, display_name, modality, priority, enabled, quota_label, source, endpoint_scope
+        ) VALUES (?, ?, ?, ?, ?, 1, ?, 'user', ?)
+        ON CONFLICT(platform, model_id, endpoint_scope) DO UPDATE SET
+          display_name = excluded.display_name,
+          modality = excluded.modality,
+          source = 'user',
+          enabled = 1
+      `).run(
+        normalizedPlatform,
+        modelId,
+        displayName,
+        modality,
+        caps.priority ?? 10,
+        caps.quota_label ?? caps.quotaLabel ?? '',
+        endpointScope,
+      );
+      clearCatalogModelTombstone(db, 'media', normalizedPlatform, modelId);
+    }
+  });
+
+  registerTx();
+  res.json({ success: true, registered: { platform: rawPlatform, model_id: modelId, modality } });
 });
 
 modelsRouter.delete('/custom/:id', (req: Request, res: Response) => {

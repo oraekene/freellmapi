@@ -8,7 +8,7 @@ import { startCatalogSync } from './services/catalog-sync.js';
 import { startCooldownProbe } from './services/cooldown-probe.js';
 import { startModelProbe } from './services/model-probe.js';
 import { startCustomModelSync } from './services/custom-model-sync.js';
-import { startBuiltinModelDiscovery } from './services/builtin-model-discovery.js';
+import { startBuiltinModelDiscovery, startLiveModelDiscovery } from './services/builtin-model-discovery.js';
 import { installProcessSafetyNet } from './lib/process-safety-net.js';
 import { NodeScheduler } from './lib/scheduler.js';
 import { loadConfig } from './lib/config.js';
@@ -91,6 +91,7 @@ async function main() {
     startBackupScheduler(scheduler);
     startCustomModelSync(getDb(), scheduler);
     startBuiltinModelDiscovery(getDb(), scheduler);
+    startLiveModelDiscovery(getDb(), scheduler);
     // Log and analytics retention also runs on a timer, not only after a
     // logged request, so an idle server still prunes (server_logs, quota
     // observations and the other bounded logs).

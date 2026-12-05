@@ -47,6 +47,7 @@ const MODEL_PROBE_STATUS_FILENAME = '20261007_000001_model_probe_status.ts';
 const SEARCH_ENGINES_FILENAME = '20261013_000001_search_engines.ts';
 const DECISION_REQUESTS_FILENAME = '20261016_000001_decision_requests.ts';
 const LLMTR_REENABLE_KEYS_FILENAME = '20261017_000001_llmtr_reenable_keys.ts';
+const CATALOG_PROVENANCE_TIMESTAMPS_FILENAME = '20261205_000001_catalog_provenance_timestamps.ts';
 const REMOVE_GITHUB_PROVIDER_FILENAME = '20261017_000002_remove_github_provider.ts';
 const REQUEST_FAILURE_ATTRIBUTION_FILENAME = '20261017_233153_request_failure_attribution.ts';
 const REMOVE_AURAY_PROVIDER_FILENAME = '20261019_000001_remove_auray_provider.ts';
@@ -173,6 +174,7 @@ describe('migration round trip', () => {
         CUSTOM_DECISION_FORMAT_FILENAME,
         REQUEST_ATTEMPTS_POINTER_FILENAME,
         CHAIN_RETIREMENT_MARK_FILENAME,
+        CATALOG_PROVENANCE_TIMESTAMPS_FILENAME,
       ]);
     } finally {
       db.close();

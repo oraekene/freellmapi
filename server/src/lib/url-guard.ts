@@ -208,6 +208,31 @@ function blockPrivateEnabled(): boolean {
   return /^(1|true|yes)$/i.test(process.env.FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS ?? '');
 }
 
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split('.').map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return (((parts[0]! << 24) >>> 0) + ((parts[1]! << 16) >>> 0) + ((parts[2]! << 8) >>> 0) + parts[3]!) >>> 0;
+}
+
+export function isIpInAllowedSubnets(ip: string, rawSubnets = process.env.SSRF_ALLOWED_SUBNETS): boolean {
+  if (!rawSubnets || !rawSubnets.trim()) return false;
+  const target = ipv4ToInt(ip);
+  if (target === null) return false;
+  for (const token of rawSubnets.split(',')) {
+    const cidr = token.trim();
+    if (!cidr) continue;
+    const [baseIp, prefixStr] = cidr.split('/');
+    if (!baseIp) continue;
+    const base = ipv4ToInt(baseIp.trim());
+    if (base === null) continue;
+    const prefix = prefixStr === undefined ? 32 : Number(prefixStr);
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > 32) continue;
+    const mask = prefix === 0 ? 0 : (0xffffffff << (32 - prefix)) >>> 0;
+    if ((target & mask) === (base & mask)) return true;
+  }
+  return false;
+}
+
 /**
  * Assess whether an outbound custom-provider URL is safe to contact.
  * Never throws on malformed input — a bad URL comes back as {allowed: false}.
@@ -258,6 +283,7 @@ export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}
   }
 
   const blockPrivate = opts.blockPrivate ?? blockPrivateEnabled();
+  const isDockerHost = hostname === 'host.docker.internal';
   for (const address of addresses) {
     const cls = classifyIp(address);
     if (cls === 'metadata') {
@@ -267,6 +293,7 @@ export async function assessProviderUrl(rawUrl: string, opts: AssessOptions = {}
       return { allowed: false, reason: `resolves to a link-local address (${address})` };
     }
     if (blockPrivate && (cls === 'loopback' || cls === 'private')) {
+      if (isDockerHost || isIpInAllowedSubnets(address)) continue;
       return {
         allowed: false,
         reason: `resolves to a private address (${address})${opts.blockPrivate === undefined ? ' and FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS is set' : ''}`,

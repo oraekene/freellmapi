@@ -1,0 +1,14 @@
+admin:
+  email: "admin@internal.local"
+  password: "changeme123!"
+
+catalog:
+  feedUrl: "https://oraekene.github.io/freellmapi-catalog-pipeline/catalog.json"
+  publicKey: "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEAJ7nwx3X4eO1ne+vLLFI5Bn4CZ4KGZ9E7ric22eGVWT4=\n-----END PUBLIC KEY-----"
+  pruneMode: "custom-preserve"
+  syncIntervalMs: 21600000
+
+discovery:
+  enabled: true
+  intervalMs: 43200000
+  autoEnable: true

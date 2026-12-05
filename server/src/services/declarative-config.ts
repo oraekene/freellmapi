@@ -120,12 +120,65 @@ const oidcSchema = z.object({
   postLogoutRedirectUri: z.string().url().optional(),
 }).strict();
 
+export interface DeclarativeCatalogConfig {
+  feedUrl?: string;
+  publicKey?: string;
+  publicKeyPrevious?: string;
+  authToken?: string;
+  pruneMode?: 'strict' | 'custom-preserve' | 'additive';
+  syncIntervalMs?: number;
+  disableSync?: boolean;
+}
+
+export interface DeclarativeDiscoveryConfig {
+  enabled?: boolean;
+  intervalMs?: number;
+  autoEnable?: boolean;
+  includeFunded?: boolean;
+}
+
+export function applyDeclarativeCatalogSettings(config: DeclarativeCatalogConfig): void {
+  if (config.feedUrl) process.env.CATALOG_FEED_URL = config.feedUrl;
+  if (config.publicKey) process.env.CATALOG_PUBLIC_KEY = config.publicKey;
+  if (config.publicKeyPrevious) process.env.CATALOG_PUBLIC_KEY_PREVIOUS = config.publicKeyPrevious;
+  if (config.authToken) process.env.CATALOG_AUTH_TOKEN = config.authToken;
+  if (config.pruneMode) process.env.CATALOG_PRUNE_MODE = config.pruneMode;
+  if (config.syncIntervalMs !== undefined) process.env.CATALOG_SYNC_INTERVAL_MS = String(config.syncIntervalMs);
+  if (config.disableSync !== undefined) process.env.CATALOG_DISABLE_SYNC = String(config.disableSync);
+}
+
+export function applyDeclarativeDiscoverySettings(config: DeclarativeDiscoveryConfig): void {
+  if (config.enabled !== undefined) process.env.DISCOVERY_ENABLED = String(config.enabled);
+  if (config.intervalMs !== undefined) process.env.DISCOVERY_INTERVAL_MS = String(config.intervalMs);
+  if (config.autoEnable !== undefined) process.env.DISCOVERY_AUTO_ENABLE = String(config.autoEnable);
+  if (config.includeFunded !== undefined) process.env.DISCOVERY_INCLUDE_FUNDED = String(config.includeFunded);
+}
+
+const catalogConfigSchema = z.object({
+  feedUrl: z.string().url().optional(),
+  publicKey: z.string().min(1).optional(),
+  publicKeyPrevious: z.string().min(1).optional(),
+  authToken: z.string().optional(),
+  pruneMode: z.enum(['strict', 'custom-preserve', 'additive']).optional(),
+  syncIntervalMs: z.number().int().positive().optional(),
+  disableSync: z.boolean().optional(),
+}).strict();
+
+const discoveryConfigSchema = z.object({
+  enabled: z.boolean().optional(),
+  intervalMs: z.number().int().nonnegative().optional(),
+  autoEnable: z.boolean().optional(),
+  includeFunded: z.boolean().optional(),
+}).strict();
+
 const declarativeConfigSchema = z.object({
   admin: adminSchema.optional(),
   oidc: oidcSchema.optional(),
   // Premium license key (freellmapi.co). Same minimum as the dashboard's
   // POST /api/premium/key length gate.
   license: z.string().min(8).optional(),
+  catalog: catalogConfigSchema.optional(),
+  discovery: discoveryConfigSchema.optional(),
   keys: z.array(keySchema).optional(),
   customProviders: z.array(customProviderSchema).optional(),
   models: z.array(modelSchema).optional(),
@@ -178,12 +231,94 @@ interface NormalizedCustomModel {
   fallbackEnabled?: boolean;
 }
 
+function parseSimpleYamlScalar(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed === 'null' || trimmed === '~') return null;
+  if (trimmed === 'true') return true;
+  if (trimmed === 'false') return false;
+  if (/^-?\d+(\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
+    const inner = trimmed.slice(1, -1);
+    return trimmed.startsWith('"') ? inner.replace(/\\n/g, '\n').replace(/\\"/g, '"') : inner;
+  }
+  return trimmed;
+}
+
+/** Lightweight indentation-based YAML parser for declarative startup config files. */
+export function parseSimpleYaml(text: string): Record<string, unknown> {
+  const root: Record<string, unknown> = {};
+  const stack: Array<{ indent: number; target: Record<string, unknown> | unknown[] }> = [
+    { indent: -1, target: root },
+  ];
+
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]!;
+    const stripped = rawLine.replace(/\s+#.*$/, '').trimEnd();
+    if (!stripped.trim() || stripped.trimStart().startsWith('#')) continue;
+
+    const indent = stripped.length - stripped.trimStart().length;
+    const content = stripped.trimStart();
+
+    while (stack.length > 1 && indent <= stack[stack.length - 1]!.indent) {
+      stack.pop();
+    }
+    const parent = stack[stack.length - 1]!.target;
+
+    if (content.startsWith('- ')) {
+      if (!Array.isArray(parent)) continue;
+      const itemText = content.slice(2).trim();
+      const colonIdx = itemText.indexOf(':');
+      if (colonIdx > 0 && !itemText.startsWith('"') && !itemText.startsWith("'")) {
+        const obj: Record<string, unknown> = {};
+        const k = itemText.slice(0, colonIdx).trim();
+        const v = itemText.slice(colonIdx + 1).trim();
+        obj[k] = v ? parseSimpleYamlScalar(v) : {};
+        parent.push(obj);
+        stack.push({ indent: indent + 1, target: obj });
+      } else {
+        parent.push(parseSimpleYamlScalar(itemText));
+      }
+      continue;
+    }
+
+    const colonIdx = content.indexOf(':');
+    if (colonIdx <= 0 || Array.isArray(parent)) continue;
+    const key = content.slice(0, colonIdx).trim();
+    const rest = content.slice(colonIdx + 1).trim();
+
+    if (rest.length > 0) {
+      parent[key] = parseSimpleYamlScalar(rest);
+      continue;
+    }
+
+    // Look ahead to see if child is a sequence or mapping
+    let nextIsList = false;
+    for (let j = i + 1; j < lines.length; j++) {
+      const look = lines[j]!.trim();
+      if (!look || look.startsWith('#')) continue;
+      nextIsList = look.startsWith('- ');
+      break;
+    }
+    const child: Record<string, unknown> | unknown[] = nextIsList ? [] : {};
+    parent[key] = child;
+    stack.push({ indent, target: child });
+  }
+  return root;
+}
+
 function readConfigFromEnv(): { source: string; value: unknown } | null {
   const inline = process.env.FREEAPI_CONFIG_JSON?.trim();
   if (inline) return { source: 'FREEAPI_CONFIG_JSON', value: JSON.parse(inline) };
 
   const configPath = process.env.FREEAPI_CONFIG_PATH?.trim();
-  if (configPath) return { source: configPath, value: JSON.parse(fs.readFileSync(configPath, 'utf8')) };
+  if (configPath) {
+    const raw = fs.readFileSync(configPath, 'utf8');
+    if (/\.ya?ml$/i.test(configPath)) {
+      return { source: configPath, value: parseSimpleYaml(raw) };
+    }
+    return { source: configPath, value: JSON.parse(raw) };
+  }
 
   return null;
 }
@@ -613,6 +748,13 @@ export function applyDeclarativeConfig(input: unknown, source = 'inline'): Decla
     }
   });
   apply();
+
+  if (parsed.data.catalog) {
+    applyDeclarativeCatalogSettings(parsed.data.catalog);
+  }
+  if (parsed.data.discovery) {
+    applyDeclarativeDiscoverySettings(parsed.data.discovery);
+  }
 
   if (parsed.data.oidc) {
     setDeclarativeOidcConfig(parsed.data.oidc);

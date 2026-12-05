@@ -1,0 +1,32 @@
+services:
+  freellmapi:
+    image: ghcr.io/oraekene/freellmapi:custom-latest
+    container_name: freellmapi-node
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3001"
+    environment:
+      - NODE_ENV=production
+      - PORT=3001
+      - ENCRYPTION_KEY=${ENCRYPTION_KEY}
+      - CATALOG_FEED_URL=${CATALOG_FEED_URL:-https://oraekene.github.io/freellmapi-catalog-pipeline/catalog.json}
+      - CATALOG_PUBLIC_KEY=${CATALOG_PUBLIC_KEY}
+      - CATALOG_PUBLIC_KEY_PREVIOUS=${CATALOG_PUBLIC_KEY_PREVIOUS:-}
+      - CATALOG_PRUNE_MODE=custom-preserve
+      - CATALOG_SYNC_INTERVAL_MS=21600000
+      - DISCOVERY_ENABLED=true
+      - DISCOVERY_INTERVAL_MS=43200000
+      - DISCOVERY_AUTO_ENABLE=true
+      - FREEAPI_CONFIG_PATH=/app/server/freellmapi.config.yaml
+    volumes:
+      - freellmapi-data:/app/server/data
+      - ./freellmapi.config.yaml:/app/server/freellmapi.config.yaml:ro
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:3001/api/ping"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  freellmapi-data:

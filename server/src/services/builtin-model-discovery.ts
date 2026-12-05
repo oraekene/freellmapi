@@ -367,3 +367,278 @@ export function startBuiltinModelDiscovery(db: Db, scheduler: Scheduler): (() =>
   if (intervalMs <= 0 || builtinDiscoveryMode() !== 'auto') return null;
   return scheduler.every(intervalMs, () => { void runBuiltinModelDiscovery(db); }, { name: 'builtin-model-discovery' });
 }
+
+// ── Automated Live /v1/models Discovery (Safe Free-Tier Expansion) ──────────
+
+export const LIVE_DISCOVERY_SOURCE = 'live-discovery';
+
+/** Safe free-tier built-in platforms eligible for automated /v1/models discovery.
+ *  Funded/paid-risk accounts (siliconflow, longcat, reka, opencode, xkiro, etc.)
+ *  are intentionally excluded unless DISCOVERY_INCLUDE_FUNDED=true. */
+export const SAFE_FREE_DISCOVERY_PLATFORMS: readonly Platform[] = [
+  'google',
+  'openrouter',
+  'groq',
+  'cerebras',
+  'mistral',
+  'nvidia',
+  'cohere',
+  'kilo',
+  'ovh',
+  'llm7',
+  'huggingface',
+  'bazaarlink',
+  'routeway',
+  'orcarouter',
+  'unorouter',
+  'sealion',
+];
+
+const FREE_ONLY_AGGREGATORS = new Set<string>([
+  'openrouter',
+  'routeway',
+  'orcarouter',
+  'unorouter',
+  'kilo',
+  'bazaarlink',
+]);
+
+const DEFAULT_DISCOVERY_INTERVAL_MS = 12 * 60 * 60 * 1000;
+
+export function liveDiscoveryEnabled(): boolean {
+  return /^(1|true|yes)$/i.test(process.env.DISCOVERY_ENABLED ?? '');
+}
+
+export function liveDiscoveryIntervalMs(): number {
+  const raw = process.env.DISCOVERY_INTERVAL_MS?.trim();
+  if (!raw) return DEFAULT_DISCOVERY_INTERVAL_MS;
+  const ms = Number(raw);
+  return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms) : DEFAULT_DISCOVERY_INTERVAL_MS;
+}
+
+export function liveDiscoveryAutoEnable(): boolean {
+  const raw = process.env.DISCOVERY_AUTO_ENABLE?.trim();
+  if (!raw) return true;
+  return !/^(0|false|no)$/i.test(raw);
+}
+
+export function liveDiscoveryIncludeFunded(): boolean {
+  return /^(1|true|yes)$/i.test(process.env.DISCOVERY_INCLUDE_FUNDED ?? '');
+}
+
+function allowedLiveDiscoveryPlatforms(): Set<string> {
+  const explicit = process.env.DISCOVERY_PLATFORMS?.trim();
+  if (explicit) {
+    return new Set(explicit.split(',').map((s) => s.trim()).filter(Boolean));
+  }
+  const allowed = new Set<string>(SAFE_FREE_DISCOVERY_PLATFORMS);
+  if (liveDiscoveryIncludeFunded()) {
+    for (const p of BUILTIN_DISCOVERY_PLATFORMS) allowed.add(p);
+  }
+  return allowed;
+}
+
+export interface LiveDiscoveredModel {
+  id: string;
+  contextWindow?: number;
+  supportsTools?: boolean;
+  supportsVision?: boolean;
+  supportsReasoning?: boolean;
+}
+
+export interface LiveDiscoveryResult {
+  added: number;
+  skipped: number;
+  tombstoned: number;
+  failures: Array<{ platform: string; error: string }>;
+}
+
+export class ModelDiscoveryService {
+  constructor(private db: Db) {}
+
+  public async runDiscovery(onlyPlatform?: string): Promise<LiveDiscoveryResult> {
+    const allowed = allowedLiveDiscoveryPlatforms();
+    const rows = this.db.prepare(`
+      SELECT id, platform, encrypted_key, iv, auth_tag, proxy_encrypted, proxy_iv, proxy_auth_tag
+        FROM api_keys
+       WHERE enabled = 1 AND status != 'invalid'
+       ORDER BY CASE status WHEN 'healthy' THEN 0 ELSE 1 END, id
+    `).all() as KeyRow[];
+
+    const oneKeyPerPlatform = new Map<string, KeyRow>();
+    for (const row of rows) {
+      if (onlyPlatform && row.platform !== onlyPlatform) continue;
+      if (!allowed.has(row.platform)) continue;
+      if (!oneKeyPerPlatform.has(row.platform)) {
+        oneKeyPerPlatform.set(row.platform, row);
+      }
+    }
+
+    let added = 0;
+    let skipped = 0;
+    let tombstoned = 0;
+    const failures: Array<{ platform: string; error: string }> = [];
+
+    for (const [platform, keyRow] of oneKeyPerPlatform) {
+      try {
+        const apiKey = decrypt(keyRow.encrypted_key, keyRow.iv, keyRow.auth_tag);
+        const discovered = await withKeyProxy(decryptProxyUrl(keyRow), () =>
+          this.fetchPlatformModels(platform, apiKey),
+        );
+        for (const model of discovered) {
+          const outcome = this.upsertDiscoveredModel(platform, model);
+          if (outcome === 'added') added++;
+          else if (outcome === 'tombstoned') tombstoned++;
+          else skipped++;
+        }
+      } catch (err) {
+        const rawMsg = err instanceof Error ? err.message : String(err);
+        // Strip any query string key parameter before logging
+        const safeMsg = rawMsg.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+        failures.push({ platform, error: safeMsg });
+        console.error(`[Discovery] Failed polling platform ${platform}: ${safeMsg}`);
+      }
+    }
+
+    return { added, skipped, tombstoned, failures };
+  }
+
+  private async fetchPlatformModels(platform: string, apiKey: string): Promise<LiveDiscoveredModel[]> {
+    if (platform === 'openrouter') {
+      const res = await fetch('https://openrouter.ai/api/v1/models', {
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { data?: any[] };
+      return (data.data ?? [])
+        .filter(
+          (m) =>
+            typeof m?.id === 'string' &&
+            (m.id.endsWith(':free') ||
+              (Number(m.pricing?.prompt) === 0 && Number(m.pricing?.completion) === 0)),
+        )
+        .map((m) => ({
+          id: m.id as string,
+          contextWindow: typeof m.context_length === 'number' ? m.context_length : 32768,
+          supportsTools:
+            Boolean(m.supported_parameters?.includes?.('tools')) ||
+            Boolean(m.description?.toLowerCase?.().includes('tools')),
+          supportsVision:
+            Boolean(m.architecture?.modality?.includes?.('image')) ||
+            Boolean(m.architecture?.input_modalities?.includes?.('image')),
+          supportsReasoning:
+            m.id.includes('r1') || m.id.includes('reasoning') || m.id.includes('thinking'),
+        }));
+    }
+
+    if (platform === 'google') {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}`,
+        { signal: AbortSignal.timeout(20_000) },
+      );
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as { models?: any[] };
+      return (data.models ?? [])
+        .filter((m) => Array.isArray(m?.supportedGenerationMethods) && m.supportedGenerationMethods.includes('generateContent'))
+        .map((m) => {
+          const id = String(m.name ?? '').replace(/^models\//, '');
+          return {
+            id,
+            contextWindow: typeof m.inputTokenLimit === 'number' ? m.inputTokenLimit : 32768,
+            supportsTools: true,
+            supportsVision: true,
+            supportsReasoning: id.includes('thinking') || id.includes('2.5') || id.includes('3.'),
+          };
+        })
+        .filter((m) => m.id.length > 0);
+    }
+
+    const provider = getProvider(platform as Platform);
+    if (!(provider instanceof OpenAICompatProvider)) return [];
+
+    const discovered = await discoverProviderModels(
+      provider,
+      apiKey,
+      provider.modelsUrl.replace(/\/models\/?$/, ''),
+    );
+    const { accepted } = autoRegistrable(discovered, platform);
+    const freeOnly = FREE_ONLY_AGGREGATORS.has(platform);
+
+    return accepted
+      .filter((m) => !freeOnly || m.isFree === true || m.id.endsWith(':free') || m.id.endsWith('-free'))
+      .map((m) => ({
+        id: m.id,
+        contextWindow: m.contextWindow ?? 8192,
+        supportsTools: true,
+        supportsVision: m.vision ?? (/\b(vision|vl)\b/i.test(m.id)),
+        supportsReasoning: /\b(r1|reasoner|reasoning|thinking)\b/i.test(m.id),
+      }));
+  }
+
+  private upsertDiscoveredModel(platform: string, model: LiveDiscoveredModel): 'added' | 'skipped' | 'tombstoned' {
+    if (isCatalogModelTombstoned(this.db, 'chat', platform, model.id)) {
+      return 'tombstoned';
+    }
+    const exists = this.db
+      .prepare("SELECT 1 FROM models WHERE platform = ? AND model_id = ? AND endpoint_scope = ''")
+      .get(platform, model.id);
+    if (exists) return 'skipped';
+
+    const seed = customModelSeed(this.db);
+    const enabled = liveDiscoveryAutoEnable() ? 1 : 0;
+
+    const insertTx = this.db.transaction(() => {
+      this.db.prepare(`
+        INSERT INTO models (
+          platform, model_id, display_name, intelligence_rank, speed_rank, size_label,
+          rpm_limit, rpd_limit, tpm_limit, tpd_limit, monthly_token_budget, context_window,
+          enabled, key_id, supports_tools, supports_vision, source, endpoint_scope
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '', ?, ?, NULL, ?, ?, ?, '')
+        ON CONFLICT(platform, model_id, endpoint_scope) DO NOTHING
+      `).run(
+        platform,
+        model.id,
+        model.id,
+        seed.intelligenceRank,
+        seed.speedRank,
+        seed.sizeLabel,
+        model.contextWindow ?? 8192,
+        enabled,
+        model.supportsTools !== false ? 1 : 0,
+        model.supportsVision ? 1 : 0,
+        LIVE_DISCOVERY_SOURCE,
+      );
+
+      this.db.prepare(`
+        INSERT INTO model_discovery_provenance (kind, platform, model_id, source, discovered_at)
+        VALUES ('chat', ?, ?, ?, datetime('now'))
+        ON CONFLICT(kind, platform, model_id) DO UPDATE SET
+          source = excluded.source,
+          discovered_at = excluded.discovered_at
+      `).run(platform, model.id, LIVE_DISCOVERY_SOURCE);
+
+      const row = this.db
+        .prepare("SELECT id FROM models WHERE platform = ? AND model_id = ? AND endpoint_scope = ''")
+        .get(platform, model.id) as { id: number } | undefined;
+      if (row) {
+        const inChain = this.db.prepare('SELECT 1 FROM fallback_config WHERE model_db_id = ?').get(row.id);
+        if (!inChain) {
+          const max = (this.db.prepare('SELECT COALESCE(MAX(priority), 0) AS m FROM fallback_config').get() as { m: number }).m;
+          this.db.prepare('INSERT INTO fallback_config (model_db_id, priority, enabled) VALUES (?, ?, ?)').run(row.id, max + 1, enabled);
+        }
+        ensureModelInProfiles(this.db, row.id);
+      }
+    });
+
+    insertTx();
+    return 'added';
+  }
+}
+
+export function startLiveModelDiscovery(db: Db, scheduler: Scheduler): (() => void) | null {
+  if (!liveDiscoveryEnabled()) return null;
+  const intervalMs = liveDiscoveryIntervalMs();
+  if (intervalMs <= 0) return null;
+  const service = new ModelDiscoveryService(db);
+  return scheduler.every(intervalMs, () => { void service.runDiscovery(); }, { name: 'live-model-discovery' });
+}
