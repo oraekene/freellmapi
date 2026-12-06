@@ -775,3 +775,15 @@ function textOfCompletion(res: ChatCompletionResponse): string {
   }
   return '';
 }
+
+export {
+  ModelDiscoveryService,
+  startLiveModelDiscovery,
+  triggerLiveModelDiscovery,
+  resetLiveDiscoveryThrottle,
+  SAFE_FREE_DISCOVERY_PLATFORMS,
+  LIVE_DISCOVERY_SOURCE,
+  type LiveDiscoveredModel,
+  type LiveDiscoveryResult,
+} from './builtin-model-discovery.js';
+

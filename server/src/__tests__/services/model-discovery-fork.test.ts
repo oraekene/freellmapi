@@ -1,7 +1,14 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { initDb, getDb } from '../../db/index.js';
 import { encrypt } from '../../lib/crypto.js';
-import { ModelDiscoveryService } from '../../services/builtin-model-discovery.js';
+import {
+  ModelDiscoveryService,
+  startLiveModelDiscovery,
+  triggerLiveModelDiscovery,
+  resetLiveDiscoveryThrottle,
+} from '../../services/model-discovery.js';
+import { triggerBuiltinModelDiscovery } from '../../services/builtin-model-discovery.js';
+import { NodeScheduler } from '../../lib/scheduler.js';
 import { recordCatalogModelTombstone } from '../../services/model-state.js';
 
 const realFetch = globalThis.fetch;
@@ -19,18 +26,25 @@ function addKey(platform: string, secret = 'sk-secret-key-123456', status = 'hea
 describe('ModelDiscoveryService (live /v1/models discovery)', () => {
   beforeEach(() => {
     process.env.ENCRYPTION_KEY = '0'.repeat(64);
+    delete process.env.DISCOVERY_ENABLED;
+    delete process.env.DISCOVERY_INTERVAL_MS;
     delete process.env.DISCOVERY_AUTO_ENABLE;
     delete process.env.DISCOVERY_INCLUDE_FUNDED;
     delete process.env.DISCOVERY_PLATFORMS;
+    resetLiveDiscoveryThrottle();
     initDb(':memory:');
   });
 
   afterEach(() => {
     globalThis.fetch = realFetch;
+    vi.useRealTimers();
     vi.restoreAllMocks();
+    delete process.env.DISCOVERY_ENABLED;
+    delete process.env.DISCOVERY_INTERVAL_MS;
     delete process.env.DISCOVERY_AUTO_ENABLE;
     delete process.env.DISCOVERY_INCLUDE_FUNDED;
     delete process.env.DISCOVERY_PLATFORMS;
+    resetLiveDiscoveryThrottle();
   });
 
   it('discovers OpenRouter :free models, Gemini generateContent models, and safe OpenAI-compat models while respecting tombstones', async () => {
@@ -150,4 +164,78 @@ describe('ModelDiscoveryService (live /v1/models discovery)', () => {
     expect(errSpy).toHaveBeenCalled();
     expect(String(errSpy.mock.calls[0]![0])).not.toContain('AIzaSuperSecretTokenValue');
   });
+
+  it('triggers live discovery on key_added/healthy via triggerBuiltinModelDiscovery when DISCOVERY_ENABLED=true', async () => {
+    const db = getDb();
+    process.env.DISCOVERY_ENABLED = 'true';
+    addKey('groq', 'gsk_trigger_secret');
+
+    globalThis.fetch = vi.fn(async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes('api.groq.com/openai/v1/models')) {
+        return new Response(
+          JSON.stringify({ data: [{ id: 'groq-triggered-model' }] }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    }) as any;
+
+    const directRun = triggerLiveModelDiscovery(db, 'groq', 'key_added');
+    expect(directRun).not.toBeNull();
+    const res = await directRun!;
+    expect(res.added).toBe(1);
+
+    const row = db
+      .prepare("SELECT source FROM models WHERE platform = 'groq' AND model_id = 'groq-triggered-model'")
+      .get() as { source: string } | undefined;
+    expect(row?.source).toBe('live-discovery');
+
+    resetLiveDiscoveryThrottle();
+    (globalThis.fetch as any).mockImplementationOnce(async () =>
+      new Response(
+        JSON.stringify({ data: [{ id: 'groq-hook-triggered-model' }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    );
+    triggerBuiltinModelDiscovery(db, 'groq', 'key_added');
+    await vi.waitFor(() => {
+      const wiredRow = db
+        .prepare("SELECT source FROM models WHERE platform = 'groq' AND model_id = 'groq-hook-triggered-model'")
+        .get() as { source: string } | undefined;
+      expect(wiredRow?.source).toBe('live-discovery');
+    });
+  });
+
+  it('schedules a 15s boot pass and periodic interval via startLiveModelDiscovery', async () => {
+    vi.useFakeTimers();
+    const db = getDb();
+    process.env.DISCOVERY_ENABLED = 'true';
+    process.env.DISCOVERY_INTERVAL_MS = '60000';
+    addKey('groq', 'gsk_sched_secret');
+
+    let callCount = 0;
+    globalThis.fetch = vi.fn(async () => {
+      callCount += 1;
+      return new Response(
+        JSON.stringify({ data: [{ id: `groq-sched-model-${callCount}` }] }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    }) as any;
+
+    const scheduler = new NodeScheduler();
+    const stop = startLiveModelDiscovery(db, scheduler);
+    expect(stop).not.toBeNull();
+
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(callCount).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(callCount).toBe(2);
+
+    stop!();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(callCount).toBe(2);
+  });
 });
+

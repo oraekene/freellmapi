@@ -333,6 +333,9 @@ export function triggerBuiltinModelDiscovery(
   platform: string,
   reason: 'key_added' | 'healthy',
 ): Promise<BuiltinDiscoveryResult> | null {
+  if (liveDiscoveryEnabled()) {
+    void triggerLiveModelDiscovery(db, platform, reason);
+  }
   if (builtinDiscoveryMode() !== 'auto') return null;
   if (!isBuiltinDiscoveryEligible(db, platform)) return null;
   const pending = inFlight.get(platform);
@@ -635,10 +638,53 @@ export class ModelDiscoveryService {
   }
 }
 
+const liveInFlight = new Map<string, Promise<LiveDiscoveryResult>>();
+const liveLastEventRunMs = new Map<string, number>();
+
+export function triggerLiveModelDiscovery(
+  db: Db,
+  platform: string,
+  reason: 'key_added' | 'healthy',
+): Promise<LiveDiscoveryResult> | null {
+  if (!liveDiscoveryEnabled()) return null;
+  if (!allowedLiveDiscoveryPlatforms().has(platform)) return null;
+  const pending = liveInFlight.get(platform);
+  if (pending) return pending;
+  if (reason === 'healthy') {
+    const last = liveLastEventRunMs.get(platform) ?? 0;
+    if (Date.now() - last < EVENT_MIN_GAP_MS) return null;
+  }
+  liveLastEventRunMs.set(platform, Date.now());
+  const service = new ModelDiscoveryService(db);
+  const run = service
+    .runDiscovery(platform)
+    .catch((err: unknown): LiveDiscoveryResult => {
+      const safeMsg = (err instanceof Error ? err.message : String(err)).replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+      console.error(`[Discovery] ${platform}: ${safeMsg}`);
+      return { added: 0, skipped: 0, tombstoned: 0, failures: [{ platform, error: safeMsg }] };
+    })
+    .finally(() => liveInFlight.delete(platform));
+  liveInFlight.set(platform, run);
+  return run;
+}
+
+export function resetLiveDiscoveryThrottle(): void {
+  liveInFlight.clear();
+  liveLastEventRunMs.clear();
+}
+
 export function startLiveModelDiscovery(db: Db, scheduler: Scheduler): (() => void) | null {
   if (!liveDiscoveryEnabled()) return null;
   const intervalMs = liveDiscoveryIntervalMs();
   if (intervalMs <= 0) return null;
   const service = new ModelDiscoveryService(db);
-  return scheduler.every(intervalMs, () => { void service.runDiscovery(); }, { name: 'live-model-discovery' });
+  const run = () => {
+    void service.runDiscovery();
+  };
+  const cancelBoot = scheduler.after(15_000, run);
+  const cancelEvery = scheduler.every(intervalMs, run, { name: 'live-model-discovery' });
+  return () => {
+    cancelBoot();
+    cancelEvery();
+  };
 }
